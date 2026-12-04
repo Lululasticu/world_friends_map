@@ -1,51 +1,134 @@
 <!DOCTYPE html>
-<html lang="fr">
+<html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>Mon premier site</title>
-
-    <style>
-        body {
-            font-family: Arial, sans-serif;
-            text-align: center;
-            background-color: #f0f0f0;
-            margin-top: 100px;
-        }
-
-        h1 {
-            color: #2c3e50;
-        }
-
-        button {
-            padding: 10px 20px;
-            font-size: 18px;
-            border: none;
-            border-radius: 8px;
-            background-color: #3498db;
-            color: white;
-            cursor: pointer;
-        }
-
-        button:hover {
-            background-color: #2980b9;
-        }
-    </style>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>World friends map</title>
+    <link rel="stylesheet" href="style.css">
 </head>
 <body>
 
-    <h1>Bonjour Lucas 👋</h1>
-    <p>Nombre de clics : <span id="compteur">0</span></p>
+    <header class="topbar">
+        <div class="brand">
+            <h1>🌍 World friends map</h1>
+            <p id="stats" class="stats"></p>
+        </div>
+        <div class="topbar-right">
+            <span class="hint">Scroll to zoom · drag to pan · click on a country</span>
+            <button id="open-pins" class="btn btn-accent" type="button">📍 Meeting places</button>
+        </div>
+    </header>
 
-    <button id="bouton">Clique-moi !</button>
+    <!-- Main world map -->
+    <main id="map">
+        <svg id="svg"></svg>
 
-    <script>
-        let compteur = 0;
+        <div id="legend" class="legend"></div>
 
-        document.getElementById("bouton").addEventListener("click", () => {
-            compteur++;
-            document.getElementById("compteur").textContent = compteur;
-        });
-    </script>
+        <div class="controls">
+            <button id="zoom-in" type="button" title="Zoom in" aria-label="Zoom in">+</button>
+            <button id="zoom-out" type="button" title="Zoom out" aria-label="Zoom out">−</button>
+            <button id="zoom-reset" type="button" title="Reset view" aria-label="Reset view">⟲</button>
+        </div>
 
+        <div id="country-tooltip" class="country-tooltip hidden"></div>
+
+        <div id="loading" class="loading">Loading the map…</div>
+    </main>
+
+    <!-- Country window: list of people + person details -->
+    <div id="country-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="country-title">
+        <div class="modal-card">
+            <header class="modal-header">
+                <button id="back-btn" class="icon-btn hidden" type="button" aria-label="Back to the list">←</button>
+                <div class="modal-titles">
+                    <h2 id="country-title"></h2>
+                    <span id="country-count" class="badge"></span>
+                </div>
+                <button id="country-close" class="icon-btn" type="button" aria-label="Close">×</button>
+            </header>
+
+            <!-- List view -->
+            <section id="list-view" class="modal-body">
+                <form id="add-form" class="add-form" autocomplete="off">
+                    <input id="add-name" type="text" placeholder="Name of someone you met…" maxlength="80" required>
+                    <button id="add-pin" class="btn btn-ghost" type="button" title="Pin on the map where you first met this person">📍 Pin</button>
+                    <button class="btn btn-primary" type="submit">Add</button>
+                </form>
+                <p id="empty-msg" class="empty">Nobody registered for this country yet.</p>
+                <p id="order-hint" class="order-hint hidden"></p>
+                <ul id="people-list" class="people-list"></ul>
+            </section>
+
+            <!-- Person view -->
+            <section id="person-view" class="modal-body hidden">
+                <label class="field">
+                    <span>Name</span>
+                    <input id="p-name" type="text" maxlength="80">
+                </label>
+                <label class="field">
+                    <span>Nationality</span>
+                    <input id="p-nationality" type="text" maxlength="80" placeholder="e.g. Spanish">
+                </label>
+                <label class="field">
+                    <span>Age</span>
+                    <input id="p-age" type="number" min="0" max="130" placeholder="e.g. 27">
+                </label>
+                <label class="field">
+                    <span>Other information</span>
+                    <textarea id="p-notes" rows="4" placeholder="Where you met, interests, anything worth remembering…"></textarea>
+                </label>
+
+                <div class="pin-row">
+                    <div>
+                        <span class="field-label">Where we first met</span>
+                        <span id="p-pin-status" class="pin-status"></span>
+                    </div>
+                    <button id="p-pin-btn" class="btn btn-ghost" type="button">📍 Set pin</button>
+                </div>
+
+                <div class="person-actions">
+                    <button id="p-delete" class="btn btn-danger" type="button">Delete</button>
+                    <button id="p-done" class="btn btn-primary" type="button">Done</button>
+                </div>
+            </section>
+        </div>
+    </div>
+
+    <!-- Pin map window -->
+    <div id="pin-modal" class="modal modal-top hidden" role="dialog" aria-modal="true" aria-labelledby="pin-title">
+        <div class="modal-card modal-card-wide">
+            <header class="modal-header">
+                <div class="modal-titles">
+                    <h2 id="pin-title"></h2>
+                </div>
+                <button id="pin-close" class="icon-btn" type="button" aria-label="Close">×</button>
+            </header>
+
+            <p id="pin-hint" class="pin-hint"></p>
+
+            <div id="pin-map" class="pin-map">
+                <svg id="pin-svg"></svg>
+                <div class="controls">
+                    <button id="pin-zoom-in" type="button" title="Zoom in" aria-label="Zoom in">+</button>
+                    <button id="pin-zoom-out" type="button" title="Zoom out" aria-label="Zoom out">−</button>
+                    <button id="pin-zoom-reset" type="button" title="Reset view" aria-label="Reset view">⟲</button>
+                </div>
+                <div id="pin-legend" class="legend hidden"></div>
+                <div id="pin-tooltip" class="pin-tooltip hidden"></div>
+            </div>
+
+            <footer id="pin-footer" class="pin-footer">
+                <button id="pin-remove" class="btn btn-danger" type="button">Remove pin</button>
+                <input id="pin-place" class="pin-place" type="text" placeholder="Name of the place (e.g. Barcelona)" maxlength="60" autocomplete="off">
+                <button id="pin-cancel" class="btn btn-ghost" type="button">Cancel</button>
+                <button id="pin-confirm" class="btn btn-primary" type="button">Use this pin</button>
+            </footer>
+        </div>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/topojson-client@3/dist/topojson-client.min.js"></script>
+    <script src="script.js"></script>
 </body>
 </html>
