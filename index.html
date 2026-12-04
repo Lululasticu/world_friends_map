@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <title>Mon premier site</title>
+
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            text-align: center;
+            background-color: #f0f0f0;
+            margin-top: 100px;
+        }
+
+        h1 {
+            color: #2c3e50;
+        }
+
+        button {
+            padding: 10px 20px;
+            font-size: 18px;
+            border: none;
+            border-radius: 8px;
+            background-color: #3498db;
+            color: white;
+            cursor: pointer;
+        }
+
+        button:hover {
+            background-color: #2980b9;
+        }
+    </style>
+</head>
+<body>
+
+    <h1>Bonjour Lucas 👋</h1>
+    <p>Nombre de clics : <span id="compteur">0</span></p>
+
+    <button id="bouton">Clique-moi !</button>
+
+    <script>
+        let compteur = 0;
+
+        document.getElementById("bouton").addEventListener("click", () => {
+            compteur++;
+            document.getElementById("compteur").textContent = compteur;
+        });
+    </script>
+
+</body>
+</html>
