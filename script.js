@@ -23,18 +23,27 @@ const SHOW_EMPTY_COUNTRY_PREVIEW = true;  // also show the preview when nobody i
 // Pins
 const PIN_COLOR = "#ff4d6d";
 const PIN_SIZE = 0.8;          // 1 = default size
-const SHOW_PIN_LABELS = true;  // show the place name next to each pin
+const SHOW_PIN_LABELS = true;  // show the person's name next to each pin
 
 // Pin map: color of the countries while choosing a place
 const PIN_MAP_COUNTRY_COLOR = "#cfd9ea";
+
+// Pictures (stored compressed in your account)
+const MAX_PHOTOS_PER_PERSON = 8;
+const PHOTO_MAX_SIZE = 900;    // longest side, in pixels
+const PHOTO_QUALITY = 0.72;    // JPEG quality, from 0 to 1
+
+// Search
+const SEARCH_RESULTS_LIMIT = 20;
 
 // Other
 const MAX_ZOOM = 60;
 const LEGACY_STORAGE_KEY = "worldFriendsMap.people.v1"; // data saved on this device before accounts existed
 const SAVE_DELAY_MS = 800; // short wait after an edit before saving to the cloud
+// Natural Earth 1:50m data: detailed enough to include almost every country, including small ones
+const WORLD_URL = "https://cdn.jsdelivr.net/npm/world-atlas@2/countries-50m.json";
 
-// ---------- FIREBASE — paste your project's config here ----------
-// Firebase console > Project settings > Your apps > Web app > "Config"
+// ---------- FIREBASE ----------
 const FIREBASE_CONFIG = {
     apiKey: "AIzaSyCrP5wcQa-YCDiZw8P7kInibJIAwS06HOk",
     authDomain: "world-friends-map.firebaseapp.com",
@@ -46,8 +55,6 @@ const FIREBASE_CONFIG = {
 
 // Usernames are turned into emails with this domain (Firebase Authentication needs an email)
 const AUTH_EMAIL_DOMAIN = "users.worldfriendsmap.app";
-// Natural Earth 1:50m data: detailed enough to include almost every country, including small ones
-const WORLD_URL = "https://cdn.jsdelivr.net/npm/world-atlas@2/countries-50m.json";
 
 /* ========================================================================== */
 
@@ -87,18 +94,104 @@ function formatCoords(pin) {
     return `${lat}, ${lon}`;
 }
 
-function hasAge(person) {
-    return person.age !== "" && person.age !== null && person.age !== undefined;
+// Closes a window when the dark background around it is clicked
+function closeOnBackdrop(modal, closeFn) {
+    let pressed = false;
+    modal.addEventListener("mousedown", (event) => { pressed = event.target === modal; });
+    modal.addEventListener("click", (event) => {
+        if (pressed && event.target === modal) closeFn();
+    });
+}
+
+// ---------- Dates and ages ----------
+function todayIso() {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function parseIsoDate(iso) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || "");
+    return match ? { y: Number(match[1]), m: Number(match[2]), d: Number(match[3]) } : null;
+}
+
+// Number of full years between a date (YYYY-MM-DD) and today
+function fullYearsSince(iso) {
+    const parts = parseIsoDate(iso);
+    if (!parts) return null;
+    const now = new Date();
+    let years = now.getFullYear() - parts.y;
+    const month = now.getMonth() + 1;
+    if (month < parts.m || (month === parts.m && now.getDate() < parts.d)) years--;
+    return Math.max(0, years);
+}
+
+// Current age: from the birthday if known, otherwise from the age entered (it goes up every year)
+function getAge(person) {
+    if (person.birthDate) return fullYearsSince(person.birthDate);
+    if (person.ageInfo && Number.isFinite(person.ageInfo.value)) {
+        return person.ageInfo.value + (fullYearsSince(person.ageInfo.since) || 0);
+    }
+    return null;
 }
 
 /* ==========================================================================
-   Data (saved in the browser's localStorage)
+   Person data format
    ========================================================================== */
 
-let people = []; // filled from the user's cloud data after login
-let countsByCountry = new Map();   // people per country (main map colors)
+// Brings any saved person (including data from older versions) to the current format
+function normalizePerson(raw) {
+    const person = {
+        id: raw.id || newId(),
+        name: String(raw.name || "").trim() || "Unnamed",
+        country: raw.country || "",
+        nationalities: [],
+        birthDate: typeof raw.birthDate === "string" && parseIsoDate(raw.birthDate) ? raw.birthDate : "",
+        ageInfo: null,
+        howMet: raw.howMet || "",
+        notes: raw.notes || "",
+        pin: null,
+        photos: Array.isArray(raw.photos) ? raw.photos.filter((id) => typeof id === "string") : []
+    };
+
+    if (raw.pin && Number.isFinite(raw.pin.lon) && Number.isFinite(raw.pin.lat)) {
+        person.pin = { lon: raw.pin.lon, lat: raw.pin.lat, name: raw.pin.name || "" };
+    }
+
+    // Nationalities: the person's country first, then the others
+    const addNationality = (value) => {
+        const text = String(value || "").trim();
+        if (text && !person.nationalities.some((n) => n.toLowerCase() === text.toLowerCase())) {
+            person.nationalities.push(text);
+        }
+    };
+    addNationality(person.country);
+    (Array.isArray(raw.nationalities) ? raw.nationalities : []).forEach(addNationality);
+    addNationality(raw.nationality); // field used by older versions
+
+    // Age
+    if (raw.ageInfo && Number.isFinite(Number(raw.ageInfo.value)) && parseIsoDate(raw.ageInfo.since)) {
+        person.ageInfo = { value: Number(raw.ageInfo.value), since: raw.ageInfo.since };
+    } else if (raw.age !== "" && raw.age !== null && raw.age !== undefined && Number.isFinite(Number(raw.age))) {
+        person.ageInfo = { value: Number(raw.age), since: todayIso() }; // field used by older versions
+    }
+    if (person.birthDate) person.ageInfo = null;
+
+    return person;
+}
+
+/* ==========================================================================
+   Data
+   ========================================================================== */
+
+let people = [];                    // people shown on the maps (yours, or the ones of the map you are viewing)
+let ownPeopleStash = null;          // your own people, kept aside while you view another map
+let viewer = null;                  // { uid, username, isPublic } while viewing someone else's map
+let readOnly = false;               // true while viewing someone else's map
+let countsByCountry = new Map();    // people per country (main map colors)
 let pinCountsByCountry = new Map(); // pins per country (meeting places map colors)
 let countriesData = null;
+
+const ownPeople = () => (viewer ? ownPeopleStash : people);
 
 // Reads the data saved on this device before accounts existed (used for a one-time import)
 function loadLegacyPeople() {
@@ -112,11 +205,7 @@ function loadLegacyPeople() {
 }
 
 function savePeople() {
-    try {
-        scheduleSave(); // saved to the user's account in the cloud (see the Firebase section)
-    } catch (error) {
-        console.warn("Could not save the data:", error);
-    }
+    scheduleSave(); // saved to the user's account in the cloud (see the Firebase section)
 }
 
 // The order of the `people` array is the order shown in each country's list
@@ -245,7 +334,7 @@ function createMap({
             .attr("cy", -20)
             .attr("r", 4);
 
-        // Place name next to the pin
+        // Name next to the pin
         if (SHOW_PIN_LABELS) {
             groups.filter((d) => d.label)
                 .append("text")
@@ -325,6 +414,9 @@ let hoverCountry = null;
 let lastPointer = { clientX: 0, clientY: 0 };
 const previewEl = $("country-tooltip");
 
+// A private profile only shares names and pins: country details stay hidden
+const countryDetailsHidden = () => Boolean(viewer && !viewer.isPublic);
+
 function hideCountryPreview() {
     clearTimeout(hoverTimer);
     hoverTimer = null;
@@ -382,6 +474,7 @@ const mainMap = createMap({
     onViewChange: hideCountryPreview,
     onCountryEnter: (event, d) => {
         hideCountryPreview();
+        if (countryDetailsHidden()) return;
         const name = d.properties.name;
         hoverCountry = name;
         lastPointer = { clientX: event.clientX, clientY: event.clientY };
@@ -399,6 +492,7 @@ const mainMap = createMap({
 function refreshAll() {
     countsByCountry = new Map();
     people.forEach((p) => {
+        if (!p.country) return;
         countsByCountry.set(p.country, (countsByCountry.get(p.country) || 0) + 1);
     });
 
@@ -408,10 +502,17 @@ function refreshAll() {
 }
 
 function updateStats() {
-    const countries = [...countsByCountry.values()].filter((n) => n > 0).length;
     const total = people.length;
+    const noun = total === 1 ? "person" : "people";
+
+    if (viewer && !viewer.isPublic) {
+        $("stats").textContent = `${total} ${noun} met`;
+        return;
+    }
+
+    const countries = [...countsByCountry.values()].filter((n) => n > 0).length;
     $("stats").textContent = total
-        ? `${total} ${total === 1 ? "person" : "people"} met · ${countries} ${countries === 1 ? "country" : "countries"}`
+        ? `${total} ${noun} met · ${countries} ${countries === 1 ? "country" : "countries"}`
         : "Nobody registered yet";
 }
 
@@ -426,6 +527,8 @@ let pendingPin = null; // pin chosen while registering a new person
 let dragId = null;     // person being dragged in the list
 
 function openCountryModal(name) {
+    if (countryDetailsHidden()) return;
+
     hideCountryPreview();
     currentCountry = name;
     currentPersonId = null;
@@ -433,11 +536,12 @@ function openCountryModal(name) {
     $("add-name").value = "";
     updateAddPinButton();
 
+    countryModal.classList.toggle("readonly", readOnly);
     mainMap.highlight(name);
     updateCountryHeader();
     showList();
     countryModal.classList.remove("hidden");
-    $("add-name").focus();
+    if (!readOnly) $("add-name").focus();
 }
 
 function closeCountryModal() {
@@ -463,7 +567,7 @@ function showList() {
 
 // Moves a person before/after another one (the order is saved)
 function movePerson(id, targetId, placeAfter) {
-    if (id === targetId) return;
+    if (readOnly || id === targetId) return;
     const from = people.findIndex((p) => p.id === id);
     if (from < 0) return;
 
@@ -484,6 +588,15 @@ function clearDropMarks() {
         .forEach((node) => node.classList.remove("drop-before", "drop-after"));
 }
 
+function personMeta(person) {
+    const others = person.nationalities.filter((n) => n.toLowerCase() !== (person.country || "").toLowerCase());
+    const age = getAge(person);
+    return [
+        others.length ? `also ${others.join(", ")}` : "",
+        age !== null ? `${age} yrs` : ""
+    ].filter(Boolean).join(" · ");
+}
+
 function renderList() {
     const list = peopleOf(currentCountry);
     const ul = $("people-list");
@@ -492,25 +605,22 @@ function renderList() {
     $("empty-msg").classList.toggle("hidden", list.length > 0);
 
     const hint = $("order-hint");
-    hint.classList.toggle("hidden", list.length < 2);
+    hint.classList.toggle("hidden", readOnly || list.length < 2);
     hint.textContent = `Drag a row (or use the arrows) to reorder. The first ${HOVER_LIST_SIZE} (yellow edge) appear when you hover the country on the map.`;
 
     list.forEach((person, index) => {
         const li = el("li");
         const row = el("div", "person-item");
-        row.draggable = true;
         row.tabIndex = 0;
         row.setAttribute("role", "button");
-        if (index < HOVER_LIST_SIZE) row.classList.add("in-preview");
+        if (index < HOVER_LIST_SIZE && !readOnly) row.classList.add("in-preview");
 
-        row.append(el("span", "drag-handle", "⋮⋮"));
+        if (!readOnly) {
+            row.draggable = true;
+            row.append(el("span", "drag-handle", "⋮⋮"));
+        }
         row.append(el("span", "person-name", person.name));
-
-        const meta = [
-            person.nationality && person.nationality.trim(),
-            hasAge(person) ? `${person.age} yrs` : ""
-        ].filter(Boolean).join(" · ");
-        row.append(el("span", "person-meta", meta));
+        row.append(el("span", "person-meta", personMeta(person)));
 
         if (person.pin) {
             const pinIcon = el("span", "person-pin", "📍");
@@ -518,26 +628,62 @@ function renderList() {
             row.append(pinIcon);
         }
 
-        // Up / down arrows
-        const buttons = el("span", "move-btns");
-        const up = el("button", "move-btn", "▲");
-        const down = el("button", "move-btn", "▼");
-        up.type = "button";
-        down.type = "button";
-        up.title = "Move up";
-        down.title = "Move down";
-        up.disabled = index === 0;
-        down.disabled = index === list.length - 1;
-        up.addEventListener("click", (event) => {
-            event.stopPropagation();
-            movePerson(person.id, list[index - 1].id, false);
-        });
-        down.addEventListener("click", (event) => {
-            event.stopPropagation();
-            movePerson(person.id, list[index + 1].id, true);
-        });
-        buttons.append(up, down);
-        row.append(buttons);
+        if (!readOnly) {
+            // Up / down arrows
+            const buttons = el("span", "move-btns");
+            const up = el("button", "move-btn", "▲");
+            const down = el("button", "move-btn", "▼");
+            up.type = "button";
+            down.type = "button";
+            up.title = "Move up";
+            down.title = "Move down";
+            up.disabled = index === 0;
+            down.disabled = index === list.length - 1;
+            up.addEventListener("click", (event) => {
+                event.stopPropagation();
+                movePerson(person.id, list[index - 1].id, false);
+            });
+            down.addEventListener("click", (event) => {
+                event.stopPropagation();
+                movePerson(person.id, list[index + 1].id, true);
+            });
+            buttons.append(up, down);
+            row.append(buttons);
+
+            // Drag and drop
+            row.addEventListener("dragstart", (event) => {
+                dragId = person.id;
+                event.dataTransfer.effectAllowed = "move";
+                event.dataTransfer.setData("text/plain", person.id);
+                row.classList.add("dragging");
+            });
+            row.addEventListener("dragend", () => {
+                dragId = null;
+                row.classList.remove("dragging");
+                clearDropMarks();
+            });
+            row.addEventListener("dragover", (event) => {
+                if (!dragId || dragId === person.id) return;
+                event.preventDefault();
+                const rect = row.getBoundingClientRect();
+                const after = event.clientY > rect.top + rect.height / 2;
+                clearDropMarks();
+                row.classList.add(after ? "drop-after" : "drop-before");
+            });
+            row.addEventListener("dragleave", () => {
+                row.classList.remove("drop-before", "drop-after");
+            });
+            row.addEventListener("drop", (event) => {
+                if (!dragId) return;
+                event.preventDefault();
+                const rect = row.getBoundingClientRect();
+                const after = event.clientY > rect.top + rect.height / 2;
+                const movedId = dragId;
+                dragId = null;
+                clearDropMarks();
+                movePerson(movedId, person.id, after);
+            });
+        }
 
         // Open the person's details
         row.addEventListener("click", () => showPerson(person.id));
@@ -545,43 +691,25 @@ function renderList() {
             if (event.key === "Enter" && event.target === row) showPerson(person.id);
         });
 
-        // Drag and drop
-        row.addEventListener("dragstart", (event) => {
-            dragId = person.id;
-            event.dataTransfer.effectAllowed = "move";
-            event.dataTransfer.setData("text/plain", person.id);
-            row.classList.add("dragging");
-        });
-        row.addEventListener("dragend", () => {
-            dragId = null;
-            row.classList.remove("dragging");
-            clearDropMarks();
-        });
-        row.addEventListener("dragover", (event) => {
-            if (!dragId || dragId === person.id) return;
-            event.preventDefault();
-            const rect = row.getBoundingClientRect();
-            const after = event.clientY > rect.top + rect.height / 2;
-            clearDropMarks();
-            row.classList.add(after ? "drop-after" : "drop-before");
-        });
-        row.addEventListener("dragleave", () => {
-            row.classList.remove("drop-before", "drop-after");
-        });
-        row.addEventListener("drop", (event) => {
-            if (!dragId) return;
-            event.preventDefault();
-            const rect = row.getBoundingClientRect();
-            const after = event.clientY > rect.top + rect.height / 2;
-            const movedId = dragId;
-            dragId = null;
-            clearDropMarks();
-            movePerson(movedId, person.id, after);
-        });
-
         li.append(row);
         ul.append(li);
     });
+}
+
+// ---------- Person details ----------
+function fillCountryDatalist() {
+    const list = $("country-names");
+    if (list.childElementCount || !countriesData) return;
+
+    countriesData.features
+        .map((feature) => feature.properties.name)
+        .filter(Boolean)
+        .sort((a, b) => a.localeCompare(b))
+        .forEach((name) => {
+            const option = document.createElement("option");
+            option.value = name;
+            list.append(option);
+        });
 }
 
 function showPerson(id) {
@@ -593,11 +721,79 @@ function showPerson(id) {
     $("person-view").classList.remove("hidden");
     $("back-btn").classList.remove("hidden");
 
+    fillCountryDatalist();
     $("p-name").value = person.name;
-    $("p-nationality").value = person.nationality || "";
-    $("p-age").value = hasAge(person) ? person.age : "";
+    $("p-howmet").value = person.howMet || "";
     $("p-notes").value = person.notes || "";
+    $("p-photo-status").textContent = "";
+    $("p-nat-input").value = "";
+
+    renderAgeFields(person);
+    renderNationalities(person);
     updatePersonPinStatus(person);
+    renderPhotos(person);
+    applyPersonReadOnly(person);
+}
+
+function applyPersonReadOnly(person) {
+    ["p-name", "p-howmet", "p-notes"].forEach((id) => { $(id).readOnly = readOnly; });
+    $("p-birthday").disabled = readOnly;
+    $("p-birthday").max = todayIso();
+    $("p-age").disabled = readOnly || Boolean(person.birthDate);
+
+    // When viewing, empty optional sections are hidden
+    $("p-age-row").classList.toggle("hidden", readOnly && getAge(person) === null);
+    $("p-met-field").classList.toggle("hidden", readOnly && !person.howMet);
+    $("p-notes-field").classList.toggle("hidden", readOnly && !person.notes);
+    $("p-photos-field").classList.toggle("hidden", readOnly && !person.photos.length);
+    $("p-pin-row").classList.toggle("hidden", readOnly && !person.pin);
+}
+
+function renderAgeFields(person) {
+    const age = getAge(person);
+    $("p-birthday").value = person.birthDate || "";
+    $("p-age").value = age === null ? "" : age;
+    $("p-age").disabled = readOnly || Boolean(person.birthDate);
+}
+
+function renderNationalities(person) {
+    const box = $("p-nationalities");
+    box.textContent = "";
+
+    person.nationalities.forEach((nationality) => {
+        const chip = el("span", "chip", nationality);
+        const isCountry = nationality.toLowerCase() === (person.country || "").toLowerCase();
+
+        if (!readOnly && !isCountry) {
+            const remove = el("button", "chip-remove", "×");
+            remove.type = "button";
+            remove.title = `Remove ${nationality}`;
+            remove.addEventListener("click", () => {
+                person.nationalities = person.nationalities.filter((n) => n !== nationality);
+                savePeople();
+                renderNationalities(person);
+            });
+            chip.append(remove);
+        }
+        box.append(chip);
+    });
+}
+
+function addNationality() {
+    if (readOnly) return;
+    const person = personById(currentPersonId);
+    if (!person) return;
+
+    const input = $("p-nat-input");
+    const value = input.value.trim();
+    if (!value) return;
+
+    if (!person.nationalities.some((n) => n.toLowerCase() === value.toLowerCase())) {
+        person.nationalities.push(value);
+        savePeople();
+        renderNationalities(person);
+    }
+    input.value = "";
 }
 
 function updatePersonPinStatus(person) {
@@ -618,6 +814,8 @@ function updateAddPinButton() {
 // Add a person (at the end of the country's list)
 $("add-form").addEventListener("submit", (event) => {
     event.preventDefault();
+    if (readOnly) return;
+
     const input = $("add-name");
     const name = input.value.trim();
     if (!name || !currentCountry) return;
@@ -626,10 +824,13 @@ $("add-form").addEventListener("submit", (event) => {
         id: newId(),
         name,
         country: currentCountry,
-        nationality: "",
-        age: "",
+        nationalities: [currentCountry],
+        birthDate: "",
+        ageInfo: null,
+        howMet: "",
         notes: "",
-        pin: pendingPin
+        pin: pendingPin,
+        photos: []
     });
 
     pendingPin = null;
@@ -643,6 +844,7 @@ $("add-form").addEventListener("submit", (event) => {
 
 // Pin while registering a new person
 $("add-pin").addEventListener("click", () => {
+    if (readOnly) return;
     const typed = $("add-name").value.trim();
     openPinPicker({
         title: `Where did you first meet ${typed || "this person"}?`,
@@ -658,6 +860,7 @@ $("add-pin").addEventListener("click", () => {
 // Edit person details (saved automatically)
 function bindPersonField(id, apply) {
     $(id).addEventListener("input", (event) => {
+        if (readOnly) return;
         const person = personById(currentPersonId);
         if (!person) return;
         apply(person, event.target.value);
@@ -668,11 +871,56 @@ function bindPersonField(id, apply) {
 bindPersonField("p-name", (person, value) => {
     if (value.trim()) person.name = value.trim();
 });
-bindPersonField("p-nationality", (person, value) => { person.nationality = value; });
-bindPersonField("p-age", (person, value) => { person.age = value === "" ? "" : Number(value); });
+bindPersonField("p-howmet", (person, value) => { person.howMet = value; });
 bindPersonField("p-notes", (person, value) => { person.notes = value; });
 
+// Birthday: the age is then calculated and stays up to date by itself
+$("p-birthday").addEventListener("input", (event) => {
+    if (readOnly) return;
+    const person = personById(currentPersonId);
+    if (!person) return;
+
+    const value = event.target.value;
+    if (value) {
+        const parts = parseIsoDate(value);
+        if (!parts || value > todayIso()) return; // ignore invalid or future dates
+        person.birthDate = value;
+        person.ageInfo = null;
+    } else {
+        // Birthday removed: keep the current age as the starting point
+        const age = getAge(person);
+        person.birthDate = "";
+        person.ageInfo = age === null ? null : { value: age, since: todayIso() };
+    }
+
+    savePeople();
+    renderAgeFields(person);
+});
+
+// Age typed by hand (when the birthday is unknown)
+$("p-age").addEventListener("input", (event) => {
+    if (readOnly) return;
+    const person = personById(currentPersonId);
+    if (!person || person.birthDate) return;
+
+    const value = event.target.value;
+    const number = Number(value);
+    person.ageInfo = value === "" || !Number.isFinite(number) || number < 0
+        ? null
+        : { value: Math.floor(number), since: todayIso() };
+    savePeople();
+});
+
+$("p-nat-add").addEventListener("click", addNationality);
+$("p-nat-input").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+        event.preventDefault();
+        addNationality();
+    }
+});
+
 $("p-pin-btn").addEventListener("click", () => {
+    if (readOnly) return;
     const person = personById(currentPersonId);
     if (!person) return;
 
@@ -689,9 +937,13 @@ $("p-pin-btn").addEventListener("click", () => {
 });
 
 $("p-delete").addEventListener("click", () => {
+    if (readOnly) return;
     const person = personById(currentPersonId);
     if (!person) return;
     if (!confirm(`Delete ${person.name}?`)) return;
+
+    // Remove the person's pictures from the account too
+    person.photos.forEach((photoId) => deletePhotoDoc(photoId));
 
     people = people.filter((p) => p.id !== person.id);
     savePeople();
@@ -702,24 +954,171 @@ $("p-delete").addEventListener("click", () => {
 $("p-done").addEventListener("click", showList);
 $("back-btn").addEventListener("click", showList);
 $("country-close").addEventListener("click", closeCountryModal);
+closeOnBackdrop(countryModal, closeCountryModal);
 
-// Clicking the dark background closes the window
-let backdropPressed = false;
-countryModal.addEventListener("mousedown", (event) => { backdropPressed = event.target === countryModal; });
-countryModal.addEventListener("click", (event) => {
-    if (backdropPressed && event.target === countryModal) closeCountryModal();
+/* ==========================================================================
+   Pictures (stored compressed in the account, in Firestore)
+   ========================================================================== */
+
+const photoCache = new Map(); // "ownerUid/photoId" -> picture (data URL)
+
+const photosCollection = (ownerId) => db.collection("users").doc(ownerId).collection("photos");
+const currentOwnerUid = () => (viewer ? viewer.uid : (currentUser ? currentUser.uid : null));
+
+async function getPhotoData(ownerId, photoId) {
+    const key = `${ownerId}/${photoId}`;
+    if (photoCache.has(key)) return photoCache.get(key);
+
+    const snap = await photosCollection(ownerId).doc(photoId).get();
+    const data = snap.exists ? snap.data().data : null;
+    if (data) photoCache.set(key, data);
+    return data;
+}
+
+// Resizes and compresses a picture so it stays small
+function compressImage(file) {
+    return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const image = new Image();
+
+        image.onload = () => {
+            const scale = Math.min(1, PHOTO_MAX_SIZE / Math.max(image.width, image.height));
+            const canvas = document.createElement("canvas");
+            canvas.width = Math.max(1, Math.round(image.width * scale));
+            canvas.height = Math.max(1, Math.round(image.height * scale));
+            canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+            URL.revokeObjectURL(url);
+
+            const dataUrl = canvas.toDataURL("image/jpeg", PHOTO_QUALITY);
+            if (dataUrl.length > 900000) reject(new Error("This picture is too large."));
+            else resolve(dataUrl);
+        };
+        image.onerror = () => {
+            URL.revokeObjectURL(url);
+            reject(new Error("This picture could not be read."));
+        };
+        image.src = url;
+    });
+}
+
+function deletePhotoDoc(photoId) {
+    if (!currentUser) return;
+    photoCache.delete(`${currentUser.uid}/${photoId}`);
+    photosCollection(currentUser.uid).doc(photoId).delete().catch((error) => console.warn(error));
+}
+
+function renderPhotos(person) {
+    const grid = $("p-photos");
+    grid.textContent = "";
+    const ownerId = currentOwnerUid();
+
+    person.photos.forEach((photoId) => {
+        const item = el("div", "photo-item");
+        const image = el("img", "photo-img");
+        image.alt = `Picture of ${person.name}`;
+        item.append(image);
+
+        if (!readOnly) {
+            const remove = el("button", "photo-remove", "×");
+            remove.type = "button";
+            remove.title = "Remove this picture";
+            remove.addEventListener("click", (event) => {
+                event.stopPropagation();
+                removePhoto(person, photoId);
+            });
+            item.append(remove);
+        }
+
+        item.addEventListener("click", () => {
+            if (image.src) openLightbox(image.src);
+        });
+        grid.append(item);
+
+        getPhotoData(ownerId, photoId)
+            .then((data) => {
+                if (data) image.src = data;
+                else item.classList.add("photo-missing");
+            })
+            .catch(() => item.classList.add("photo-missing"));
+    });
+
+    $("p-photo-btn").disabled = person.photos.length >= MAX_PHOTOS_PER_PERSON;
+}
+
+function removePhoto(person, photoId) {
+    if (readOnly) return;
+    person.photos = person.photos.filter((id) => id !== photoId);
+    deletePhotoDoc(photoId);
+    savePeople();
+    renderPhotos(person);
+}
+
+async function addPhotos(fileList) {
+    if (readOnly || !currentUser) return;
+    const person = personById(currentPersonId);
+    if (!person) return;
+
+    const status = $("p-photo-status");
+    const room = MAX_PHOTOS_PER_PERSON - person.photos.length;
+    const files = [...fileList].slice(0, Math.max(0, room));
+    if (!files.length) {
+        status.textContent = `Maximum ${MAX_PHOTOS_PER_PERSON} pictures per person.`;
+        return;
+    }
+
+    let added = 0;
+    let failed = 0;
+    for (const file of files) {
+        status.textContent = `Adding picture ${added + failed + 1} of ${files.length}…`;
+        try {
+            const dataUrl = await compressImage(file);
+            const photoId = newId();
+            await photosCollection(currentUser.uid).doc(photoId).set({
+                data: dataUrl,
+                createdAt: firebase.firestore.FieldValue.serverTimestamp()
+            });
+            photoCache.set(`${currentUser.uid}/${photoId}`, dataUrl);
+            person.photos.push(photoId);
+            added++;
+            if (currentPersonId === person.id) renderPhotos(person);
+        } catch (error) {
+            console.error(error);
+            failed++;
+        }
+    }
+
+    if (added) savePeople();
+    status.textContent = failed ? `${failed} picture${failed === 1 ? "" : "s"} could not be added.` : "";
+}
+
+$("p-photo-btn").addEventListener("click", () => $("p-photo-input").click());
+$("p-photo-input").addEventListener("change", (event) => {
+    addPhotos(event.target.files);
+    event.target.value = ""; // allows choosing the same file again
 });
+
+function openLightbox(src) {
+    $("lightbox-img").src = src;
+    $("lightbox").classList.remove("hidden");
+}
+
+function closeLightbox() {
+    $("lightbox").classList.add("hidden");
+    $("lightbox-img").removeAttribute("src");
+}
+
+$("lightbox").addEventListener("click", closeLightbox);
 
 /* ==========================================================================
    Pin map window
    ========================================================================== */
 
 const pinModal = $("pin-modal");
-let pinMode = null;      // "pick" (choose a place) or "view" (see every meeting place)
-let draftPin = null;     // pin currently placed on the map
-let draftPersonName = ""; // name of the person, shown next to the pin
-let draftPlace = "";     // place name typed for the pin
-let pinCallback = null;  // called with the chosen pin (or null if removed)
+let pinMode = null;        // "pick" (choose a place) or "view" (see every meeting place)
+let draftPin = null;       // pin currently placed on the map
+let draftPlace = "";       // place name typed for the pin
+let draftPersonName = "";  // name of the person, shown next to the pin
+let pinCallback = null;    // called with the chosen pin (or null if removed)
 
 const pinMap = createMap({
     svgEl: $("pin-svg"),
@@ -749,7 +1148,7 @@ const pinMap = createMap({
         tooltip.textContent = "";
 
         tooltip.append(el("strong", null, person.name));
-        tooltip.append(el("div", null, `From: ${person.country}`));
+        if (person.country) tooltip.append(el("div", null, `From: ${person.country}`));
         tooltip.append(el("div", null, `📍 Met at: ${person.pin.name || formatCoords(person.pin)}`));
 
         tooltip.style.left = `${event.clientX - rect.left}px`;
@@ -830,10 +1229,10 @@ function openPinOverview() {
     const pinned = people.filter((p) => p.pin);
     pinCountsByCountry = computePinCounts(pinned);
 
-    $("pin-title").textContent = "Meeting places";
+    $("pin-title").textContent = viewer ? `${viewer.username}'s meeting places` : "Meeting places";
     $("pin-hint").textContent = pinned.length
-        ? `${pinned.length} ${pinned.length === 1 ? "pin" : "pins"} on the map. Countries are colored by their number of pins. Click a pin to see who you met there.`
-        : "No pins yet. Add a pin when you register someone, and it will show up here.";
+        ? `${pinned.length} ${pinned.length === 1 ? "pin" : "pins"} on the map. Countries are colored by their number of pins. Click a pin to see who it is.`
+        : "No pins yet. Pins added when registering someone show up here.";
 
     pinMap.setPins(pinned.map((p) => ({
         id: p.id,
@@ -881,65 +1280,310 @@ $("pin-cancel").addEventListener("click", closePinModal);
 $("pin-close").addEventListener("click", closePinModal);
 
 /* ==========================================================================
-   Controls, keyboard, resize
+   Settings (profile visibility)
    ========================================================================== */
 
-function wireControls(map, ids) {
-    $(ids.zoomIn).addEventListener("click", () => map.zoomBy(1.6));
-    $(ids.zoomOut).addEventListener("click", () => map.zoomBy(1 / 1.6));
-    $(ids.reset).addEventListener("click", () => map.reset());
+const settingsModal = $("settings-modal");
+let profileRef = null;
+let publicMapRef = null;
+let profileIsPublic = false;
+
+function syncSettingsUI() {
+    const value = profileIsPublic ? "public" : "private";
+    document.querySelector(`input[name="visibility"][value="${value}"]`).checked = true;
 }
 
-wireControls(mainMap, { zoomIn: "zoom-in", zoomOut: "zoom-out", reset: "zoom-reset" });
-wireControls(pinMap, { zoomIn: "pin-zoom-in", zoomOut: "pin-zoom-out", reset: "pin-zoom-reset" });
+function openSettings() {
+    if (!currentUser) return;
+    $("settings-status").textContent = "";
+    syncSettingsUI();
+    settingsModal.classList.remove("hidden");
+}
 
-document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape") return;
-    if (!pinModal.classList.contains("hidden")) closePinModal();
-    else if (!countryModal.classList.contains("hidden")) closeCountryModal();
+function closeSettings() {
+    settingsModal.classList.add("hidden");
+}
+
+async function setProfileVisibility(isPublic) {
+    if (!profileRef) return;
+    const status = $("settings-status");
+    status.textContent = "Saving…";
+
+    try {
+        await profileRef.set({
+            isPublic,
+            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+        }, { merge: true });
+        profileIsPublic = isPublic;
+        status.textContent = isPublic
+            ? "Your profile is now public."
+            : "Your profile is now private.";
+    } catch (error) {
+        console.error(error);
+        status.textContent = "Could not save this setting. Please try again.";
+        syncSettingsUI();
+    }
+}
+
+document.querySelectorAll('input[name="visibility"]').forEach((radio) => {
+    radio.addEventListener("change", () => setProfileVisibility(radio.value === "public"));
 });
 
-let resizeTimer;
-window.addEventListener("resize", () => {
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => {
-        mainMap.draw();
-        if (!pinModal.classList.contains("hidden")) pinMap.draw();
-    }, 200);
-});
+$("settings-close").addEventListener("click", closeSettings);
+closeOnBackdrop(settingsModal, closeSettings);
 
 /* ==========================================================================
-   Data loading
+   Search and viewing other people's maps (read-only)
    ========================================================================== */
 
-// Some polygons can have an inverted winding order, which makes d3 fill the whole
-// sphere except the country itself. A real country never covers more than a hemisphere,
-// so any polygon larger than that gets its rings reversed.
-function fixWinding(featureCollection) {
-    const HEMISPHERE = 2 * Math.PI;
+const searchModal = $("search-modal");
+const peopleModal = $("people-modal");
 
-    const fixPolygon = (rings) =>
-        d3.geoArea({ type: "Polygon", coordinates: rings }) > HEMISPHERE
-            ? rings.map((ring) => ring.slice().reverse())
-            : rings;
+function openSearch() {
+    searchModal.classList.remove("hidden");
+    $("search-input").focus();
+}
 
-    featureCollection.features.forEach((feature) => {
-        const geometry = feature.geometry;
-        if (!geometry) return;
+function closeSearch() {
+    searchModal.classList.add("hidden");
+}
 
-        if (geometry.type === "Polygon") {
-            geometry.coordinates = fixPolygon(geometry.coordinates);
-        } else if (geometry.type === "MultiPolygon") {
-            geometry.coordinates = geometry.coordinates.map(fixPolygon);
+function setSearchMessage(text) {
+    const node = $("search-msg");
+    node.textContent = text;
+    node.classList.toggle("hidden", !text);
+}
+
+async function runSearch(text) {
+    const query = text.trim().toLowerCase();
+    const results = $("search-results");
+    results.textContent = "";
+
+    if (!query) {
+        setSearchMessage("Type a username, or the beginning of one.");
+        return;
+    }
+    if (!db) {
+        setSearchMessage("Search is not available right now.");
+        return;
+    }
+
+    setSearchMessage("Searching…");
+    try {
+        const snap = await db.collection("profiles")
+            .orderBy("usernameLower")
+            .startAt(query)
+            .endAt(query + "\uf8ff")
+            .limit(SEARCH_RESULTS_LIMIT)
+            .get();
+
+        if (snap.empty) {
+            setSearchMessage("No map found with this username.");
+            return;
         }
+        setSearchMessage("");
+
+        snap.forEach((doc) => {
+            const data = doc.data();
+            const isMe = Boolean(currentUser && currentUser.uid === doc.id);
+
+            const li = el("li");
+            const row = el("div", "person-item");
+            row.tabIndex = 0;
+            row.setAttribute("role", "button");
+            row.append(el("span", "person-name", data.username || doc.id));
+            row.append(el("span", "person-meta", isMe ? "this is you" : ""));
+            row.append(el("span", `badge ${data.isPublic ? "public" : "private"}`, data.isPublic ? "Public" : "Private"));
+
+            const open = async () => {
+                if (isMe) {
+                    closeSearch();
+                    closeViewer();
+                    return;
+                }
+                try {
+                    await openViewer({ uid: doc.id, username: data.username || doc.id });
+                    closeSearch();
+                } catch (error) {
+                    console.error(error);
+                    setSearchMessage("Could not open this map. Please try again.");
+                }
+            };
+            row.addEventListener("click", open);
+            row.addEventListener("keydown", (event) => {
+                if (event.key === "Enter") open();
+            });
+
+            li.append(row);
+            results.append(li);
+        });
+    } catch (error) {
+        console.error(error);
+        setSearchMessage(error.code === "permission-denied"
+            ? "Search is not allowed. Check your Firestore rules."
+            : "Search failed. Please check your connection and try again.");
+    }
+}
+
+$("search-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    runSearch($("search-input").value);
+});
+$("search-close").addEventListener("click", closeSearch);
+closeOnBackdrop(searchModal, closeSearch);
+
+// Loads another user's map. Public profile: everything. Private profile: only names and pins.
+async function openViewer({ uid, username }) {
+    const profileSnap = await db.collection("profiles").doc(uid).get();
+    if (!profileSnap.exists) throw new Error("This profile does not exist anymore.");
+
+    const profile = profileSnap.data();
+    const isPublic = profile.isPublic === true;
+    let list = [];
+
+    if (isPublic) {
+        const snap = await db.collection("users").doc(uid).get();
+        if (snap.exists && Array.isArray(snap.data().people)) list = snap.data().people;
+    } else {
+        const snap = await db.collection("publicMaps").doc(uid).get();
+        if (snap.exists && Array.isArray(snap.data().people)) {
+            list = snap.data().people.map((p) => ({ id: p.id, name: p.name, pin: p.pin, country: "" }));
+        }
+    }
+
+    enterViewer({ uid, username: profile.username || username, isPublic }, list.map(normalizePerson));
+}
+
+function closeAllWindows() {
+    closeCountryModal();
+    closePinModal();
+    closeSettings();
+    closePeopleModal();
+    closeLightbox();
+    hideCountryPreview();
+}
+
+function enterViewer(info, list) {
+    // Save your own pending edits before switching
+    if (!viewer && saveTimer) {
+        clearTimeout(saveTimer);
+        pushPeople();
+    }
+    if (!viewer) ownPeopleStash = people;
+
+    viewer = info;
+    readOnly = true;
+    people = list;
+
+    closeAllWindows();
+    $("auth-screen").classList.add("hidden");
+    updateViewerBanner();
+    updateMenu();
+    refreshAll();
+
+    if (!info.isPublic && list.some((p) => p.pin)) openPinOverview();
+}
+
+function closeViewer() {
+    if (!viewer) return;
+
+    closeAllWindows();
+    viewer = null;
+    readOnly = false;
+    people = ownPeopleStash || [];
+    ownPeopleStash = null;
+
+    updateViewerBanner();
+    updateMenu();
+    refreshAll();
+    if (!currentUser) showAuthForm();
+}
+
+function updateViewerBanner() {
+    const banner = $("viewer-banner");
+    banner.classList.toggle("hidden", !viewer);
+    document.body.classList.toggle("private-view", countryDetailsHidden());
+
+    if (viewer) {
+        const text = $("viewer-text");
+        text.textContent = "";
+        text.append(
+            "👁 Viewing ",
+            el("strong", null, `${viewer.username}'s map`),
+            viewer.isPublic
+                ? " · Public profile · read-only"
+                : " · Private profile: only names and pins are visible · read-only"
+        );
+        $("viewer-close").textContent = currentUser ? "Back to my map" : "Close";
+    }
+
+    // The banner changes the height of the map
+    requestAnimationFrame(() => mainMap.draw());
+}
+
+// List of the people of the map being viewed
+function openPeopleModal() {
+    if (!viewer) return;
+
+    $("people-title").textContent = `People met by ${viewer.username}`;
+    $("people-count").textContent = people.length === 1 ? "1 person" : `${people.length} people`;
+    $("people-empty").classList.toggle("hidden", people.length > 0);
+
+    const ul = $("people-modal-list");
+    ul.textContent = "";
+
+    [...people].sort((a, b) => a.name.localeCompare(b.name)).forEach((person) => {
+        const li = el("li");
+        const row = el("div", "person-item");
+        row.append(el("span", "person-name", person.name));
+        row.append(el("span", "person-meta", person.pin && person.pin.name ? `📍 ${person.pin.name}` : ""));
+
+        // With a public profile, a click opens the person's details
+        if (viewer.isPublic && person.country) {
+            row.tabIndex = 0;
+            row.setAttribute("role", "button");
+            row.addEventListener("click", () => {
+                closePeopleModal();
+                openCountryModal(person.country);
+                showPerson(person.id);
+            });
+        } else {
+            row.style.cursor = "default";
+        }
+
+        li.append(row);
+        ul.append(li);
     });
 
-    return featureCollection;
+    peopleModal.classList.remove("hidden");
 }
+
+function closePeopleModal() {
+    peopleModal.classList.add("hidden");
+}
+
+$("viewer-people").addEventListener("click", openPeopleModal);
+$("viewer-close").addEventListener("click", closeViewer);
+$("people-close").addEventListener("click", closePeopleModal);
+closeOnBackdrop(peopleModal, closePeopleModal);
 
 /* ==========================================================================
    Menu
    ========================================================================== */
+
+function usernameOf(user) {
+    return (user.email || "").split("@")[0];
+}
+
+function updateMenu() {
+    const signedIn = Boolean(currentUser);
+    $("menu-user-label").textContent = signedIn ? "Signed in as" : "Not signed in";
+    $("menu-username").textContent = signedIn ? usernameOf(currentUser) : "Guest";
+    $("menu-home").classList.toggle("hidden", !(signedIn && viewer));
+    $("menu-settings").classList.toggle("hidden", !(signedIn && !viewer));
+    $("menu-logout").classList.toggle("hidden", !signedIn);
+    $("menu-login").classList.toggle("hidden", signedIn);
+}
 
 function openMenu() {
     $("menu-panel").classList.remove("hidden");
@@ -961,19 +1605,13 @@ document.addEventListener("click", (event) => {
     if (!event.target.closest(".menu")) closeMenu();
 });
 
-document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") closeMenu();
-});
-
-$("menu-pins").addEventListener("click", () => {
-    closeMenu();
-    openPinOverview();
-});
-
-$("menu-logout").addEventListener("click", () => {
-    closeMenu();
-    logout();
-});
+$("menu-home").addEventListener("click", () => { closeMenu(); closeViewer(); });
+$("menu-search").addEventListener("click", () => { closeMenu(); openSearch(); });
+$("menu-pins").addEventListener("click", () => { closeMenu(); openPinOverview(); });
+$("menu-settings").addEventListener("click", () => { closeMenu(); openSettings(); });
+$("menu-logout").addEventListener("click", () => { closeMenu(); logout(); });
+$("menu-login").addEventListener("click", () => { closeMenu(); closeViewer(); });
+$("auth-search").addEventListener("click", openSearch);
 
 /* ==========================================================================
    Accounts (Firebase Authentication) and cloud data (Firestore)
@@ -1000,10 +1638,6 @@ function stableJson(value) {
     );
 }
 
-function usernameOf(user) {
-    return (user.email || "").split("@")[0];
-}
-
 function setSyncStatus(state) {
     const labels = {
         loading: "☁️ Loading…",
@@ -1016,9 +1650,9 @@ function setSyncStatus(state) {
     node.classList.toggle("error", state === "error");
 }
 
-// ---------- Cloud saving ----------
+// Stores your people in your account, plus a copy with only names and pins that anyone can see
 function scheduleSave() {
-    if (!userDocRef || !dataReady) return;
+    if (readOnly || !userDocRef || !dataReady) return;
     setSyncStatus("saving");
     clearTimeout(saveTimer);
     saveTimer = setTimeout(pushPeople, SAVE_DELAY_MS);
@@ -1026,13 +1660,20 @@ function scheduleSave() {
 
 function pushPeople() {
     saveTimer = null;
-    if (!userDocRef || !dataReady) return Promise.resolve();
+    if (!userDocRef || !publicMapRef || !dataReady) return Promise.resolve();
 
-    const clean = JSON.parse(JSON.stringify(people)); // removes anything Firestore can't store
+    const clean = JSON.parse(JSON.stringify(ownPeople())); // removes anything Firestore can't store
     lastSyncedJson = stableJson(clean);
+    const stamp = firebase.firestore.FieldValue.serverTimestamp();
 
-    return userDocRef
-        .set({ people: clean, updatedAt: firebase.firestore.FieldValue.serverTimestamp() })
+    const batch = db.batch();
+    batch.set(userDocRef, { people: clean, updatedAt: stamp });
+    batch.set(publicMapRef, {
+        people: clean.map((p) => ({ id: p.id, name: p.name, pin: p.pin || null })),
+        updatedAt: stamp
+    });
+
+    return batch.commit()
         .then(() => { if (!saveTimer) setSyncStatus("saved"); })
         .catch((error) => {
             console.error(error);
@@ -1048,7 +1689,13 @@ document.addEventListener("visibilitychange", () => {
     }
 });
 
-// ---------- Cloud loading (live updates from other devices too) ----------
+// Keeps your own list up to date (kept aside while you view another map)
+function setOwnPeople(list) {
+    const normalized = list.map(normalizePerson);
+    if (viewer) ownPeopleStash = normalized;
+    else people = normalized;
+}
+
 function offerLegacyImport() {
     const legacy = loadLegacyPeople();
     if (!legacy.length) return;
@@ -1056,7 +1703,7 @@ function offerLegacyImport() {
     const label = legacy.length === 1 ? "person" : "people";
     if (!confirm(`Import the ${legacy.length} ${label} saved on this device into your account?`)) return;
 
-    people = legacy;
+    setOwnPeople(legacy);
     try { localStorage.removeItem(LEGACY_STORAGE_KEY); } catch (error) { /* ignore */ }
     pushPeople();
 }
@@ -1079,38 +1726,72 @@ function onDataSnapshot(snap) {
     if (!dataReady) {
         dataReady = true;
         if (remote) {
-            people = remote;
+            setOwnPeople(remote);
         } else {
-            people = [];
+            setOwnPeople([]);
             offerLegacyImport(); // new account: offer to import data from this device
         }
-        lastSyncedJson = stableJson(people);
+        lastSyncedJson = stableJson(ownPeople());
         setSyncStatus("saved");
         refreshAll();
+        if (remote) pushPeople(); // updates the data format and the public copy (names + pins)
         return;
     }
 
     // Change made from another device
-    if (remote && stableJson(remote) !== lastSyncedJson) {
-        people = remote;
-        lastSyncedJson = stableJson(remote);
-        refreshAll();
-        refreshOpenCountryWindow();
+    if (remote) {
+        const normalized = remote.map(normalizePerson);
+        const json = stableJson(normalized);
+        if (json === lastSyncedJson) return;
+
+        lastSyncedJson = json;
+        setOwnPeople(remote);
+        if (!viewer) {
+            refreshAll();
+            refreshOpenCountryWindow();
+        }
         setSyncStatus("saved");
     }
+}
+
+// ---------- Profile (username + public/private) ----------
+function ensureProfile(user) {
+    const username = usernameOf(user);
+    profileRef = db.collection("profiles").doc(user.uid);
+
+    profileRef.get()
+        .then((snap) => {
+            if (snap.exists) {
+                profileIsPublic = snap.data().isPublic === true;
+                return null;
+            }
+            profileIsPublic = false; // private by default
+            return profileRef.set({
+                username,
+                usernameLower: username,
+                isPublic: false,
+                createdAt: firebase.firestore.FieldValue.serverTimestamp()
+            });
+        })
+        .catch((error) => {
+            console.error(error);
+            setSyncStatus("error");
+        });
 }
 
 // ---------- Session ----------
 function startSession(user) {
     currentUser = user;
     userDocRef = db.collection("users").doc(user.uid);
+    publicMapRef = db.collection("publicMaps").doc(user.uid);
     dataReady = false;
 
-    $("menu-username").textContent = usernameOf(user);
     $("auth-password").value = "";
     $("auth-confirm").value = "";
     $("auth-screen").classList.add("hidden");
+    updateMenu();
     setSyncStatus("loading");
+    ensureProfile(user);
 
     unsubscribeData = userDocRef.onSnapshot(onDataSnapshot, (error) => {
         console.error(error);
@@ -1122,6 +1803,9 @@ function endSession() {
     if (unsubscribeData) unsubscribeData();
     unsubscribeData = null;
     userDocRef = null;
+    publicMapRef = null;
+    profileRef = null;
+    profileIsPublic = false;
     currentUser = null;
     dataReady = false;
     clearTimeout(saveTimer);
@@ -1129,11 +1813,17 @@ function endSession() {
     lastSyncedJson = "";
 
     closeMenu();
-    closePinModal();
-    closeCountryModal();
-    hideCountryPreview();
+    closeAllWindows();
+    closeSearch();
 
+    viewer = null;
+    readOnly = false;
+    ownPeopleStash = null;
     people = [];
+    photoCache.clear();
+
+    updateViewerBanner();
+    updateMenu();
     refreshAll();
     setSyncStatus("");
     showAuthForm();
@@ -1269,8 +1959,78 @@ function initFirebase() {
     return true;
 }
 
+/* ==========================================================================
+   Controls, keyboard, resize
+   ========================================================================== */
+
+function wireControls(map, ids) {
+    $(ids.zoomIn).addEventListener("click", () => map.zoomBy(1.6));
+    $(ids.zoomOut).addEventListener("click", () => map.zoomBy(1 / 1.6));
+    $(ids.reset).addEventListener("click", () => map.reset());
+}
+
+wireControls(mainMap, { zoomIn: "zoom-in", zoomOut: "zoom-out", reset: "zoom-reset" });
+wireControls(pinMap, { zoomIn: "pin-zoom-in", zoomOut: "pin-zoom-out", reset: "pin-zoom-reset" });
+
+// Escape closes the window on top
+function closeTopmostWindow() {
+    const isOpen = (node) => !node.classList.contains("hidden");
+
+    if (isOpen($("lightbox"))) closeLightbox();
+    else if (isOpen(searchModal)) closeSearch();
+    else if (isOpen(pinModal)) closePinModal();
+    else if (isOpen(peopleModal)) closePeopleModal();
+    else if (isOpen(settingsModal)) closeSettings();
+    else if (isOpen(countryModal)) closeCountryModal();
+}
+
+document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (!$("menu-panel").classList.contains("hidden")) closeMenu();
+    else closeTopmostWindow();
+});
+
+let resizeTimer;
+window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+        mainMap.draw();
+        if (!pinModal.classList.contains("hidden")) pinMap.draw();
+    }, 200);
+});
+
+/* ==========================================================================
+   Data loading
+   ========================================================================== */
+
+// Some polygons can have an inverted winding order, which makes d3 fill the whole
+// sphere except the country itself. A real country never covers more than a hemisphere,
+// so any polygon larger than that gets its rings reversed.
+function fixWinding(featureCollection) {
+    const HEMISPHERE = 2 * Math.PI;
+
+    const fixPolygon = (rings) =>
+        d3.geoArea({ type: "Polygon", coordinates: rings }) > HEMISPHERE
+            ? rings.map((ring) => ring.slice().reverse())
+            : rings;
+
+    featureCollection.features.forEach((feature) => {
+        const geometry = feature.geometry;
+        if (!geometry) return;
+
+        if (geometry.type === "Polygon") {
+            geometry.coordinates = fixPolygon(geometry.coordinates);
+        } else if (geometry.type === "MultiPolygon") {
+            geometry.coordinates = geometry.coordinates.map(fixPolygon);
+        }
+    });
+
+    return featureCollection;
+}
+
 buildLegend($("legend"), "People met");
 buildLegend($("pin-legend"), "Pins per country");
+updateMenu();
 refreshAll();
 
 // Keep the user signed in on this device (stored in the browser until they log out)

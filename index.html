@@ -20,15 +20,28 @@
                 <button id="menu-btn" class="btn btn-accent" type="button" aria-haspopup="true" aria-expanded="false">☰ Menu</button>
                 <div id="menu-panel" class="menu-panel hidden" role="menu">
                     <div class="menu-user">
-                        <span class="menu-user-label">Signed in as</span>
+                        <span id="menu-user-label" class="menu-user-label">Signed in as</span>
                         <strong id="menu-username"></strong>
                     </div>
+                    <button id="menu-home" class="menu-item hidden" type="button" role="menuitem">🏠 Back to my map</button>
+                    <button id="menu-search" class="menu-item" type="button" role="menuitem">🔎 Search a map</button>
                     <button id="menu-pins" class="menu-item" type="button" role="menuitem">📍 Meeting places</button>
-                    <button id="menu-logout" class="menu-item" type="button" role="menuitem">🚪 Log out</button>
+                    <button id="menu-settings" class="menu-item hidden" type="button" role="menuitem">⚙️ Settings</button>
+                    <button id="menu-logout" class="menu-item hidden" type="button" role="menuitem">🚪 Log out</button>
+                    <button id="menu-login" class="menu-item hidden" type="button" role="menuitem">🔑 Log in</button>
                 </div>
             </div>
         </div>
     </header>
+
+    <!-- Shown when looking at someone else's map -->
+    <div id="viewer-banner" class="viewer-banner hidden">
+        <span id="viewer-text"></span>
+        <span class="viewer-actions">
+            <button id="viewer-people" class="btn btn-ghost btn-small" type="button">👥 People</button>
+            <button id="viewer-close" class="btn btn-primary btn-small" type="button">Close</button>
+        </span>
+    </div>
 
     <!-- Main world map -->
     <main id="map">
@@ -61,7 +74,7 @@
 
             <!-- List view -->
             <section id="list-view" class="modal-body">
-                <form id="add-form" class="add-form" autocomplete="off">
+                <form id="add-form" class="add-form edit-only" autocomplete="off">
                     <input id="add-name" type="text" placeholder="Name of someone you met…" maxlength="80" required>
                     <button id="add-pin" class="btn btn-ghost" type="button" title="Pin on the map where you first met this person">📍 Pin</button>
                     <button class="btn btn-primary" type="submit">Add</button>
@@ -77,29 +90,59 @@
                     <span>Name</span>
                     <input id="p-name" type="text" maxlength="80">
                 </label>
-                <label class="field">
-                    <span>Nationality</span>
-                    <input id="p-nationality" type="text" maxlength="80" placeholder="e.g. Spanish">
-                </label>
-                <label class="field">
-                    <span>Age</span>
-                    <input id="p-age" type="number" min="0" max="130" placeholder="e.g. 27">
-                </label>
-                <label class="field">
-                    <span>Other information</span>
-                    <textarea id="p-notes" rows="4" placeholder="Where you met, interests, anything worth remembering…"></textarea>
+
+                <div id="p-age-row" class="field-row">
+                    <label class="field">
+                        <span>Birthday</span>
+                        <input id="p-birthday" type="date">
+                    </label>
+                    <label class="field">
+                        <span>Age</span>
+                        <input id="p-age" type="number" min="0" max="130" placeholder="e.g. 27">
+                    </label>
+                </div>
+                <p class="field-hint edit-only age-hint">The age updates by itself every year. If you only know the age, leave the birthday empty.</p>
+
+                <div id="p-nat-field" class="field">
+                    <span>Nationalities</span>
+                    <div id="p-nationalities" class="chips"></div>
+                    <div class="add-line edit-only">
+                        <input id="p-nat-input" type="text" list="country-names" placeholder="Add another nationality…" maxlength="60" autocomplete="off">
+                        <button id="p-nat-add" class="btn btn-ghost" type="button">Add</button>
+                    </div>
+                    <datalist id="country-names"></datalist>
+                </div>
+
+                <label id="p-met-field" class="field">
+                    <span>How we met</span>
+                    <textarea id="p-howmet" rows="3" placeholder="The story of how you met…"></textarea>
                 </label>
 
-                <div class="pin-row">
+                <div id="p-pin-row" class="pin-row">
                     <div>
                         <span class="field-label">Where we first met</span>
                         <span id="p-pin-status" class="pin-status"></span>
                     </div>
-                    <button id="p-pin-btn" class="btn btn-ghost" type="button">📍 Set pin</button>
+                    <button id="p-pin-btn" class="btn btn-ghost edit-only" type="button">📍 Set pin</button>
                 </div>
 
+                <div id="p-photos-field" class="field">
+                    <span>Pictures</span>
+                    <div id="p-photos" class="photo-grid"></div>
+                    <div class="edit-only">
+                        <button id="p-photo-btn" class="btn btn-ghost" type="button">📷 Add pictures</button>
+                        <input id="p-photo-input" type="file" accept="image/*" multiple hidden>
+                        <span id="p-photo-status" class="field-hint"></span>
+                    </div>
+                </div>
+
+                <label id="p-notes-field" class="field">
+                    <span>Other information</span>
+                    <textarea id="p-notes" rows="4" placeholder="Interests, job, anything worth remembering…"></textarea>
+                </label>
+
                 <div class="person-actions">
-                    <button id="p-delete" class="btn btn-danger" type="button">Delete</button>
+                    <button id="p-delete" class="btn btn-danger edit-only" type="button">Delete</button>
                     <button id="p-done" class="btn btn-primary" type="button">Done</button>
                 </div>
             </section>
@@ -138,6 +181,81 @@
         </div>
     </div>
 
+    <!-- Settings window -->
+    <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <div class="modal-card">
+            <header class="modal-header">
+                <div class="modal-titles">
+                    <h2 id="settings-title">Settings</h2>
+                </div>
+                <button id="settings-close" class="icon-btn" type="button" aria-label="Close">×</button>
+            </header>
+            <section class="modal-body">
+                <h3 class="settings-title">Profile visibility</h3>
+
+                <label class="radio-card">
+                    <input type="radio" name="visibility" value="private">
+                    <span>
+                        <strong>🔒 Private</strong>
+                        <small>People who find your map only see the names of the people you met and the pins where you met them.</small>
+                    </span>
+                </label>
+
+                <label class="radio-card">
+                    <input type="radio" name="visibility" value="public">
+                    <span>
+                        <strong>🌍 Public</strong>
+                        <small>People who find your map see everything you entered: details, pictures and notes. They can't change anything.</small>
+                    </span>
+                </label>
+
+                <p id="settings-status" class="settings-status"></p>
+            </section>
+        </div>
+    </div>
+
+    <!-- Search window -->
+    <div id="search-modal" class="modal modal-top hidden" role="dialog" aria-modal="true" aria-labelledby="search-title">
+        <div class="modal-card">
+            <header class="modal-header">
+                <div class="modal-titles">
+                    <h2 id="search-title">Search a map</h2>
+                </div>
+                <button id="search-close" class="icon-btn" type="button" aria-label="Close">×</button>
+            </header>
+            <section class="modal-body">
+                <form id="search-form" class="search-form" autocomplete="off">
+                    <input id="search-input" type="text" placeholder="Username…" maxlength="30" autocapitalize="none" spellcheck="false">
+                    <button class="btn btn-primary" type="submit">Search</button>
+                </form>
+                <p id="search-msg" class="empty">Type a username, or the beginning of one.</p>
+                <ul id="search-results" class="people-list"></ul>
+            </section>
+        </div>
+    </div>
+
+    <!-- People list of a viewed map -->
+    <div id="people-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="people-title">
+        <div class="modal-card">
+            <header class="modal-header">
+                <div class="modal-titles">
+                    <h2 id="people-title">People</h2>
+                    <span id="people-count" class="badge"></span>
+                </div>
+                <button id="people-close" class="icon-btn" type="button" aria-label="Close">×</button>
+            </header>
+            <section class="modal-body">
+                <p id="people-empty" class="empty hidden">Nobody here yet.</p>
+                <ul id="people-modal-list" class="people-list"></ul>
+            </section>
+        </div>
+    </div>
+
+    <!-- Picture viewer -->
+    <div id="lightbox" class="lightbox hidden">
+        <img id="lightbox-img" alt="Picture">
+    </div>
+
     <!-- Login screen -->
     <div id="auth-screen" class="auth-screen">
         <p id="auth-checking" class="auth-checking">Loading…</p>
@@ -170,6 +288,7 @@
                 <button id="auth-submit" class="btn btn-primary auth-submit" type="submit">Log in</button>
             </form>
 
+            <button id="auth-search" class="auth-link" type="button">🔎 Search a map without logging in</button>
             <p class="auth-note">You stay signed in on this device until you log out.</p>
         </div>
     </div>
