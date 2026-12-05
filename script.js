@@ -30,7 +30,22 @@ const PIN_MAP_COUNTRY_COLOR = "#cfd9ea";
 
 // Other
 const MAX_ZOOM = 60;
-const STORAGE_KEY = "worldFriendsMap.people.v1";
+const LEGACY_STORAGE_KEY = "worldFriendsMap.people.v1"; // data saved on this device before accounts existed
+const SAVE_DELAY_MS = 800; // short wait after an edit before saving to the cloud
+
+// ---------- FIREBASE — paste your project's config here ----------
+// Firebase console > Project settings > Your apps > Web app > "Config"
+const FIREBASE_CONFIG = {
+    apiKey: "AIzaSyCrP5wcQa-YCDiZw8P7kInibJIAwS06HOk",
+    authDomain: "world-friends-map.firebaseapp.com",
+    projectId: "world-friends-map",
+    storageBucket: "world-friends-map.appspot.com",
+    messagingSenderId: "892833422938",
+    appId: "1:892833422938:web:c887f6580cbeb0d38b8263"
+};
+
+// Usernames are turned into emails with this domain (Firebase Authentication needs an email)
+const AUTH_EMAIL_DOMAIN = "users.worldfriendsmap.app";
 // Natural Earth 1:50m data: detailed enough to include almost every country, including small ones
 const WORLD_URL = "https://cdn.jsdelivr.net/npm/world-atlas@2/countries-50m.json";
 
@@ -80,14 +95,15 @@ function hasAge(person) {
    Data (saved in the browser's localStorage)
    ========================================================================== */
 
-let people = loadPeople();
+let people = []; // filled from the user's cloud data after login
 let countsByCountry = new Map();   // people per country (main map colors)
 let pinCountsByCountry = new Map(); // pins per country (meeting places map colors)
 let countriesData = null;
 
-function loadPeople() {
+// Reads the data saved on this device before accounts existed (used for a one-time import)
+function loadLegacyPeople() {
     try {
-        const raw = localStorage.getItem(STORAGE_KEY);
+        const raw = localStorage.getItem(LEGACY_STORAGE_KEY);
         const parsed = raw ? JSON.parse(raw) : [];
         return Array.isArray(parsed) ? parsed : [];
     } catch (error) {
@@ -97,7 +113,7 @@ function loadPeople() {
 
 function savePeople() {
     try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(people));
+        scheduleSave(); // saved to the user's account in the cloud (see the Firebase section)
     } catch (error) {
         console.warn("Could not save the data:", error);
     }
@@ -630,6 +646,7 @@ $("add-pin").addEventListener("click", () => {
     const typed = $("add-name").value.trim();
     openPinPicker({
         title: `Where did you first meet ${typed || "this person"}?`,
+        personName: typed,
         initial: pendingPin,
         onConfirm: (pin) => {
             pendingPin = pin;
@@ -661,6 +678,7 @@ $("p-pin-btn").addEventListener("click", () => {
 
     openPinPicker({
         title: `Where did you first meet ${person.name}?`,
+        personName: person.name,
         initial: person.pin,
         onConfirm: (pin) => {
             person.pin = pin;
@@ -699,6 +717,7 @@ countryModal.addEventListener("click", (event) => {
 const pinModal = $("pin-modal");
 let pinMode = null;      // "pick" (choose a place) or "view" (see every meeting place)
 let draftPin = null;     // pin currently placed on the map
+let draftPersonName = ""; // name of the person, shown next to the pin
 let draftPlace = "";     // place name typed for the pin
 let pinCallback = null;  // called with the chosen pin (or null if removed)
 
@@ -729,10 +748,9 @@ const pinMap = createMap({
         const tooltip = $("pin-tooltip");
         tooltip.textContent = "";
 
-        const line = el("div");
-        line.append(el("strong", null, person.name), el("span", null, ` · ${person.country}`));
-        tooltip.append(line);
-        if (person.pin && person.pin.name) tooltip.append(el("div", null, `📍 ${person.pin.name}`));
+        tooltip.append(el("strong", null, person.name));
+        tooltip.append(el("div", null, `From: ${person.country}`));
+        tooltip.append(el("div", null, `📍 Met at: ${person.pin.name || formatCoords(person.pin)}`));
 
         tooltip.style.left = `${event.clientX - rect.left}px`;
         tooltip.style.top = `${event.clientY - rect.top}px`;
@@ -741,7 +759,7 @@ const pinMap = createMap({
 });
 
 function draftPinList() {
-    return draftPin ? [{ id: "draft", ...draftPin, label: draftPlace.trim() }] : [];
+    return draftPin ? [{ id: "draft", ...draftPin, label: draftPersonName.trim() }] : [];
 }
 
 function hidePinTooltip() {
@@ -767,16 +785,18 @@ function closePinModal() {
     pinMode = null;
     draftPin = null;
     draftPlace = "";
+    draftPersonName = "";
     pinCallback = null;
     hidePinTooltip();
 }
 
 // Choose where a person was first met
-function openPinPicker({ title, initial, onConfirm }) {
+function openPinPicker({ title, personName, initial, onConfirm }) {
     pinMode = "pick";
     pinCallback = onConfirm;
     draftPin = initial ? { lon: initial.lon, lat: initial.lat } : null;
     draftPlace = initial && initial.name ? initial.name : "";
+    draftPersonName = personName || "";
 
     $("pin-title").textContent = title;
     $("pin-hint").textContent = "Click anywhere on the map to place the pin, then name the place. Scroll to zoom for more precision.";
@@ -820,7 +840,7 @@ function openPinOverview() {
         personId: p.id,
         lon: p.pin.lon,
         lat: p.pin.lat,
-        label: p.pin.name || ""
+        label: p.name
     })));
     updatePinFooter();
     showPinModal();
@@ -848,7 +868,6 @@ $("pin-remove").addEventListener("click", () => {
 
 $("pin-place").addEventListener("input", (event) => {
     draftPlace = event.target.value;
-    if (draftPin) pinMap.setPins(draftPinList());
 });
 
 $("pin-place").addEventListener("keydown", (event) => {
@@ -860,7 +879,6 @@ $("pin-place").addEventListener("keydown", (event) => {
 
 $("pin-cancel").addEventListener("click", closePinModal);
 $("pin-close").addEventListener("click", closePinModal);
-$("open-pins").addEventListener("click", openPinOverview);
 
 /* ==========================================================================
    Controls, keyboard, resize
@@ -919,9 +937,347 @@ function fixWinding(featureCollection) {
     return featureCollection;
 }
 
+/* ==========================================================================
+   Menu
+   ========================================================================== */
+
+function openMenu() {
+    $("menu-panel").classList.remove("hidden");
+    $("menu-btn").setAttribute("aria-expanded", "true");
+}
+
+function closeMenu() {
+    $("menu-panel").classList.add("hidden");
+    $("menu-btn").setAttribute("aria-expanded", "false");
+}
+
+$("menu-btn").addEventListener("click", (event) => {
+    event.stopPropagation();
+    if ($("menu-panel").classList.contains("hidden")) openMenu();
+    else closeMenu();
+});
+
+document.addEventListener("click", (event) => {
+    if (!event.target.closest(".menu")) closeMenu();
+});
+
+document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeMenu();
+});
+
+$("menu-pins").addEventListener("click", () => {
+    closeMenu();
+    openPinOverview();
+});
+
+$("menu-logout").addEventListener("click", () => {
+    closeMenu();
+    logout();
+});
+
+/* ==========================================================================
+   Accounts (Firebase Authentication) and cloud data (Firestore)
+   ========================================================================== */
+
+let auth = null;
+let db = null;
+let currentUser = null;
+let userDocRef = null;
+let unsubscribeData = null;
+let saveTimer = null;
+let dataReady = false;
+let lastSyncedJson = "";
+let authMode = "login";
+
+const FIREBASE_READY = Boolean(FIREBASE_CONFIG.apiKey) && !FIREBASE_CONFIG.apiKey.startsWith("YOUR_");
+
+// JSON with sorted keys, so two identical objects always give the same text
+function stableJson(value) {
+    return JSON.stringify(value, (key, val) =>
+        val && typeof val === "object" && !Array.isArray(val)
+            ? Object.keys(val).sort().reduce((acc, k) => { acc[k] = val[k]; return acc; }, {})
+            : val
+    );
+}
+
+function usernameOf(user) {
+    return (user.email || "").split("@")[0];
+}
+
+function setSyncStatus(state) {
+    const labels = {
+        loading: "☁️ Loading…",
+        saving: "☁️ Saving…",
+        saved: "☁️ Saved",
+        error: "⚠️ Sync problem"
+    };
+    const node = $("sync-status");
+    node.textContent = labels[state] || "";
+    node.classList.toggle("error", state === "error");
+}
+
+// ---------- Cloud saving ----------
+function scheduleSave() {
+    if (!userDocRef || !dataReady) return;
+    setSyncStatus("saving");
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(pushPeople, SAVE_DELAY_MS);
+}
+
+function pushPeople() {
+    saveTimer = null;
+    if (!userDocRef || !dataReady) return Promise.resolve();
+
+    const clean = JSON.parse(JSON.stringify(people)); // removes anything Firestore can't store
+    lastSyncedJson = stableJson(clean);
+
+    return userDocRef
+        .set({ people: clean, updatedAt: firebase.firestore.FieldValue.serverTimestamp() })
+        .then(() => { if (!saveTimer) setSyncStatus("saved"); })
+        .catch((error) => {
+            console.error(error);
+            setSyncStatus("error");
+        });
+}
+
+// Save right away when the tab is hidden or closed
+document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden" && saveTimer) {
+        clearTimeout(saveTimer);
+        pushPeople();
+    }
+});
+
+// ---------- Cloud loading (live updates from other devices too) ----------
+function offerLegacyImport() {
+    const legacy = loadLegacyPeople();
+    if (!legacy.length) return;
+
+    const label = legacy.length === 1 ? "person" : "people";
+    if (!confirm(`Import the ${legacy.length} ${label} saved on this device into your account?`)) return;
+
+    people = legacy;
+    try { localStorage.removeItem(LEGACY_STORAGE_KEY); } catch (error) { /* ignore */ }
+    pushPeople();
+}
+
+function refreshOpenCountryWindow() {
+    if (!currentCountry) return;
+    if (currentPersonId && !personById(currentPersonId)) showList();
+    else if (!currentPersonId) renderList();
+}
+
+function onDataSnapshot(snap) {
+    if (snap.metadata.hasPendingWrites) return;          // echo of our own write
+    if (snap.metadata.fromCache && !snap.exists) return; // not confirmed by the server yet
+    if (saveTimer) return;                               // local edits waiting to be saved win
+
+    const data = snap.exists ? snap.data() : null;
+    const remote = data && Array.isArray(data.people) ? data.people : null;
+
+    // First load after login
+    if (!dataReady) {
+        dataReady = true;
+        if (remote) {
+            people = remote;
+        } else {
+            people = [];
+            offerLegacyImport(); // new account: offer to import data from this device
+        }
+        lastSyncedJson = stableJson(people);
+        setSyncStatus("saved");
+        refreshAll();
+        return;
+    }
+
+    // Change made from another device
+    if (remote && stableJson(remote) !== lastSyncedJson) {
+        people = remote;
+        lastSyncedJson = stableJson(remote);
+        refreshAll();
+        refreshOpenCountryWindow();
+        setSyncStatus("saved");
+    }
+}
+
+// ---------- Session ----------
+function startSession(user) {
+    currentUser = user;
+    userDocRef = db.collection("users").doc(user.uid);
+    dataReady = false;
+
+    $("menu-username").textContent = usernameOf(user);
+    $("auth-password").value = "";
+    $("auth-confirm").value = "";
+    $("auth-screen").classList.add("hidden");
+    setSyncStatus("loading");
+
+    unsubscribeData = userDocRef.onSnapshot(onDataSnapshot, (error) => {
+        console.error(error);
+        setSyncStatus("error");
+    });
+}
+
+function endSession() {
+    if (unsubscribeData) unsubscribeData();
+    unsubscribeData = null;
+    userDocRef = null;
+    currentUser = null;
+    dataReady = false;
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    lastSyncedJson = "";
+
+    closeMenu();
+    closePinModal();
+    closeCountryModal();
+    hideCountryPreview();
+
+    people = [];
+    refreshAll();
+    setSyncStatus("");
+    showAuthForm();
+}
+
+async function logout() {
+    if (saveTimer) {
+        clearTimeout(saveTimer);
+        // Don't wait forever if the device is offline
+        await Promise.race([pushPeople(), new Promise((resolve) => setTimeout(resolve, 3000))]);
+    }
+    await auth.signOut();
+}
+
+function onAuthChanged(user) {
+    $("auth-checking").classList.add("hidden");
+    if (user) startSession(user);
+    else endSession();
+}
+
+// ---------- Login screen ----------
+function showAuthForm() {
+    $("auth-screen").classList.remove("hidden");
+    $("auth-checking").classList.add("hidden");
+    $("auth-card").classList.remove("hidden");
+    $("auth-username").value = "";
+    $("auth-password").value = "";
+    $("auth-confirm").value = "";
+    setAuthMode("login");
+    $("auth-username").focus();
+}
+
+function showAuthFatal(message) {
+    $("auth-card").classList.add("hidden");
+    $("auth-checking").textContent = message;
+    $("auth-checking").classList.remove("hidden");
+}
+
+function setAuthMode(mode) {
+    authMode = mode;
+    const registering = mode === "register";
+    $("tab-login").classList.toggle("active", !registering);
+    $("tab-register").classList.toggle("active", registering);
+    $("auth-confirm-field").classList.toggle("hidden", !registering);
+    $("auth-submit").textContent = registering ? "Create account" : "Log in";
+    $("auth-password").autocomplete = registering ? "new-password" : "current-password";
+    hideAuthError();
+}
+
+function showAuthError(message) {
+    const node = $("auth-error");
+    node.textContent = message;
+    node.classList.remove("hidden");
+}
+
+function hideAuthError() {
+    $("auth-error").classList.add("hidden");
+}
+
+function friendlyAuthError(error) {
+    const messages = {
+        "auth/invalid-credential": "Wrong username or password.",
+        "auth/invalid-login-credentials": "Wrong username or password.",
+        "auth/user-not-found": "Wrong username or password.",
+        "auth/wrong-password": "Wrong username or password.",
+        "auth/email-already-in-use": "This username is already taken.",
+        "auth/weak-password": "The password must have at least 6 characters.",
+        "auth/too-many-requests": "Too many attempts. Please wait a moment and try again.",
+        "auth/network-request-failed": "Network error. Check your internet connection.",
+        "auth/operation-not-allowed": "Email/password sign-in is not enabled in your Firebase project (Authentication > Sign-in method).",
+        "auth/invalid-api-key": "The Firebase API key is invalid. Check FIREBASE_CONFIG in script.js."
+    };
+    return messages[error.code] || `Something went wrong (${error.code || error.message}).`;
+}
+
+function setAuthBusy(busy) {
+    const button = $("auth-submit");
+    button.disabled = busy;
+    if (busy) button.textContent = "Please wait…";
+    else setAuthMode(authMode);
+}
+
+$("tab-login").addEventListener("click", () => setAuthMode("login"));
+$("tab-register").addEventListener("click", () => setAuthMode("register"));
+
+$("auth-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    hideAuthError();
+
+    const username = $("auth-username").value.trim().toLowerCase();
+    const password = $("auth-password").value;
+
+    const validUsername = /^[a-z0-9][a-z0-9._-]{1,28}[a-z0-9]$/.test(username) && !username.includes("..");
+    if (!validUsername) {
+        showAuthError("Username: 3 to 30 characters (letters, numbers, . _ -), starting and ending with a letter or number.");
+        return;
+    }
+    if (!password) {
+        showAuthError("Please enter your password.");
+        return;
+    }
+    if (authMode === "register" && password !== $("auth-confirm").value) {
+        showAuthError("The two passwords are different.");
+        return;
+    }
+
+    const email = `${username}@${AUTH_EMAIL_DOMAIN}`;
+    setAuthBusy(true);
+    try {
+        if (authMode === "register") await auth.createUserWithEmailAndPassword(email, password);
+        else await auth.signInWithEmailAndPassword(email, password);
+        // onAuthStateChanged takes it from here
+    } catch (error) {
+        showAuthError(friendlyAuthError(error));
+    } finally {
+        setAuthBusy(false);
+    }
+});
+
+function initFirebase() {
+    if (typeof firebase === "undefined") {
+        showAuthFatal("Could not load Firebase. Please check your internet connection.");
+        return false;
+    }
+    if (!FIREBASE_READY) {
+        showAuthFatal("Firebase is not configured yet. Paste your Firebase config in FIREBASE_CONFIG at the top of script.js.");
+        return false;
+    }
+
+    firebase.initializeApp(FIREBASE_CONFIG);
+    auth = firebase.auth();
+    db = firebase.firestore();
+    return true;
+}
+
 buildLegend($("legend"), "People met");
 buildLegend($("pin-legend"), "Pins per country");
 refreshAll();
+
+// Keep the user signed in on this device (stored in the browser until they log out)
+if (initFirebase()) {
+    auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL).catch(console.warn);
+    auth.onAuthStateChanged(onAuthChanged);
+}
 
 d3.json(WORLD_URL)
     .then((world) => {

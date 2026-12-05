@@ -15,7 +15,18 @@
         </div>
         <div class="topbar-right">
             <span class="hint">Scroll to zoom · drag to pan · click on a country</span>
-            <button id="open-pins" class="btn btn-accent" type="button">📍 Meeting places</button>
+            <span id="sync-status" class="sync-status"></span>
+            <div class="menu">
+                <button id="menu-btn" class="btn btn-accent" type="button" aria-haspopup="true" aria-expanded="false">☰ Menu</button>
+                <div id="menu-panel" class="menu-panel hidden" role="menu">
+                    <div class="menu-user">
+                        <span class="menu-user-label">Signed in as</span>
+                        <strong id="menu-username"></strong>
+                    </div>
+                    <button id="menu-pins" class="menu-item" type="button" role="menuitem">📍 Meeting places</button>
+                    <button id="menu-logout" class="menu-item" type="button" role="menuitem">🚪 Log out</button>
+                </div>
+            </div>
         </div>
     </header>
 
@@ -127,6 +138,45 @@
         </div>
     </div>
 
+    <!-- Login screen -->
+    <div id="auth-screen" class="auth-screen">
+        <p id="auth-checking" class="auth-checking">Loading…</p>
+
+        <div id="auth-card" class="auth-card hidden">
+            <h1>🌍 World friends map</h1>
+            <p class="auth-subtitle">Log in to access your friends from anywhere.</p>
+
+            <div class="auth-tabs" role="tablist">
+                <button id="tab-login" class="auth-tab active" type="button">Log in</button>
+                <button id="tab-register" class="auth-tab" type="button">Create account</button>
+            </div>
+
+            <form id="auth-form" novalidate>
+                <label class="field">
+                    <span>Username</span>
+                    <input id="auth-username" type="text" autocomplete="username" maxlength="30" autocapitalize="none" spellcheck="false">
+                </label>
+                <label class="field">
+                    <span>Password</span>
+                    <input id="auth-password" type="password" autocomplete="current-password">
+                </label>
+                <label id="auth-confirm-field" class="field hidden">
+                    <span>Confirm password</span>
+                    <input id="auth-confirm" type="password" autocomplete="new-password">
+                </label>
+
+                <p id="auth-error" class="auth-error hidden" role="alert"></p>
+
+                <button id="auth-submit" class="btn btn-primary auth-submit" type="submit">Log in</button>
+            </form>
+
+            <p class="auth-note">You stay signed in on this device until you log out.</p>
+        </div>
+    </div>
+
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/topojson-client@3/dist/topojson-client.min.js"></script>
     <script src="script.js"></script>
