@@ -197,7 +197,7 @@
                     <input type="radio" name="visibility" value="private">
                     <span>
                         <strong>🔒 Private</strong>
-                        <small>People who find your map only see the names of the people you met and the pins where you met them.</small>
+                        <small>People who find your map see the names of the people you met, the pins where you met them and the color of each country (how many people you met there). They can't see who is from where, nor any detail.</small>
                     </span>
                 </label>
 
@@ -278,6 +278,7 @@
                     <span>Password</span>
                     <input id="auth-password" type="password" autocomplete="current-password">
                 </label>
+                <p id="auth-password-hint" class="field-hint hidden" style="margin: -6px 0 12px;">The password must have at least 6 characters.</p>
                 <label id="auth-confirm-field" class="field hidden">
                     <span>Confirm password</span>
                     <input id="auth-confirm" type="password" autocomplete="new-password">

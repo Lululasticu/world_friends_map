@@ -440,19 +440,24 @@ function positionPreview(pointer) {
 }
 
 function showCountryPreview(name) {
-    const list = peopleOf(name);
-    if (!list.length && !SHOW_EMPTY_COUNTRY_PREVIEW) return;
+    // Private profile: only the number of people is shared, not who they are
+    const hidden = countryDetailsHidden();
+    const list = hidden ? [] : peopleOf(name);
+    const count = hidden ? (countsByCountry.get(name) || 0) : list.length;
+    if (!count && !SHOW_EMPTY_COUNTRY_PREVIEW) return;
 
     previewEl.textContent = "";
 
     const title = el("div", "country-tooltip-title");
     title.append(
         el("strong", null, name),
-        el("span", "country-tooltip-count", list.length === 1 ? "1 person" : `${list.length} people`)
+        el("span", "country-tooltip-count", count === 1 ? "1 person" : `${count} people`)
     );
     previewEl.append(title);
 
-    if (list.length) {
+    if (hidden && count) {
+        previewEl.append(el("div", "country-tooltip-empty", "Names and details are private"));
+    } else if (list.length) {
         const ul = el("ul");
         list.slice(0, HOVER_LIST_SIZE).forEach((p) => ul.append(el("li", null, p.name)));
         previewEl.append(ul);
@@ -474,7 +479,6 @@ const mainMap = createMap({
     onViewChange: hideCountryPreview,
     onCountryEnter: (event, d) => {
         hideCountryPreview();
-        if (countryDetailsHidden()) return;
         const name = d.properties.name;
         hoverCountry = name;
         lastPointer = { clientX: event.clientX, clientY: event.clientY };
@@ -490,11 +494,16 @@ const mainMap = createMap({
 });
 
 function refreshAll() {
-    countsByCountry = new Map();
-    people.forEach((p) => {
-        if (!p.country) return;
-        countsByCountry.set(p.country, (countsByCountry.get(p.country) || 0) + 1);
-    });
+    if (countryDetailsHidden()) {
+        // Private profile: only the number of people per country is shared, not who they are
+        countsByCountry = new Map(viewer.countryCounts || []);
+    } else {
+        countsByCountry = new Map();
+        people.forEach((p) => {
+            if (!p.country) return;
+            countsByCountry.set(p.country, (countsByCountry.get(p.country) || 0) + 1);
+        });
+    }
 
     mainMap.recolor();
     updateStats();
@@ -504,11 +513,6 @@ function refreshAll() {
 function updateStats() {
     const total = people.length;
     const noun = total === 1 ? "person" : "people";
-
-    if (viewer && !viewer.isPublic) {
-        $("stats").textContent = `${total} ${noun} met`;
-        return;
-    }
 
     const countries = [...countsByCountry.values()].filter((n) => n > 0).length;
     $("stats").textContent = total
@@ -1440,18 +1444,27 @@ async function openViewer({ uid, username }) {
     const profile = profileSnap.data();
     const isPublic = profile.isPublic === true;
     let list = [];
+    let countryCounts = [];
 
     if (isPublic) {
         const snap = await db.collection("users").doc(uid).get();
         if (snap.exists && Array.isArray(snap.data().people)) list = snap.data().people;
     } else {
         const snap = await db.collection("publicMaps").doc(uid).get();
-        if (snap.exists && Array.isArray(snap.data().people)) {
-            list = snap.data().people.map((p) => ({ id: p.id, name: p.name, pin: p.pin, country: "" }));
+        if (snap.exists) {
+            const data = snap.data();
+            if (Array.isArray(data.people)) {
+                list = data.people.map((p) => ({ id: p.id, name: p.name, pin: p.pin, country: "" }));
+            }
+            if (Array.isArray(data.countryCounts)) {
+                countryCounts = data.countryCounts
+                    .filter((entry) => entry && entry.country)
+                    .map((entry) => [entry.country, Number(entry.count) || 0]);
+            }
         }
     }
 
-    enterViewer({ uid, username: profile.username || username, isPublic }, list.map(normalizePerson));
+    enterViewer({ uid, username: profile.username || username, isPublic, countryCounts }, list.map(normalizePerson));
 }
 
 function closeAllWindows() {
@@ -1480,8 +1493,6 @@ function enterViewer(info, list) {
     updateViewerBanner();
     updateMenu();
     refreshAll();
-
-    if (!info.isPublic && list.some((p) => p.pin)) openPinOverview();
 }
 
 function closeViewer() {
@@ -1512,7 +1523,7 @@ function updateViewerBanner() {
             el("strong", null, `${viewer.username}'s map`),
             viewer.isPublic
                 ? " · Public profile · read-only"
-                : " · Private profile: only names and pins are visible · read-only"
+                : " · Private profile: names, pins and country colors only · read-only"
         );
         $("viewer-close").textContent = currentUser ? "Back to my map" : "Close";
     }
@@ -1643,11 +1654,12 @@ function setSyncStatus(state) {
         loading: "☁️ Loading…",
         saving: "☁️ Saving…",
         saved: "☁️ Saved",
-        error: "⚠️ Sync problem"
+        error: "⚠️ Sync problem",
+        profile: "⚠️ Profile not saved: others can't find you"
     };
     const node = $("sync-status");
     node.textContent = labels[state] || "";
-    node.classList.toggle("error", state === "error");
+    node.classList.toggle("error", state === "error" || state === "profile");
 }
 
 // Stores your people in your account, plus a copy with only names and pins that anyone can see
@@ -1668,8 +1680,15 @@ function pushPeople() {
 
     const batch = db.batch();
     batch.set(userDocRef, { people: clean, updatedAt: stamp });
+    // Number of people per country (lets visitors see the map colors without knowing who is from where)
+    const counts = new Map();
+    clean.forEach((p) => {
+        if (p.country) counts.set(p.country, (counts.get(p.country) || 0) + 1);
+    });
+
     batch.set(publicMapRef, {
         people: clean.map((p) => ({ id: p.id, name: p.name, pin: p.pin || null })),
+        countryCounts: [...counts].map(([country, count]) => ({ country, count })),
         updatedAt: stamp
     });
 
@@ -1755,28 +1774,36 @@ function onDataSnapshot(snap) {
 }
 
 // ---------- Profile (username + public/private) ----------
-function ensureProfile(user) {
+// Makes sure the profile used by the search exists: created at the first login,
+// repaired if incomplete, and retried if the first attempt fails.
+async function ensureProfile(user, attempt = 1) {
     const username = usernameOf(user);
-    profileRef = db.collection("profiles").doc(user.uid);
+    const ref = db.collection("profiles").doc(user.uid);
+    profileRef = ref;
 
-    profileRef.get()
-        .then((snap) => {
-            if (snap.exists) {
-                profileIsPublic = snap.data().isPublic === true;
-                return null;
-            }
-            profileIsPublic = false; // private by default
-            return profileRef.set({
+    try {
+        const snap = await ref.get();
+        const data = snap.exists ? snap.data() : null;
+        profileIsPublic = Boolean(data && data.isPublic === true);
+
+        if (!data) {
+            // New profile: private by default
+            await ref.set({
                 username,
                 usernameLower: username,
                 isPublic: false,
                 createdAt: firebase.firestore.FieldValue.serverTimestamp()
             });
-        })
-        .catch((error) => {
-            console.error(error);
-            setSyncStatus("error");
-        });
+        } else if (data.username !== username || data.usernameLower !== username) {
+            await ref.set({ username, usernameLower: username }, { merge: true });
+        }
+    } catch (error) {
+        console.error(`Could not save the profile (attempt ${attempt}):`, error);
+        if (!currentUser || currentUser.uid !== user.uid) return; // logged out in the meantime
+
+        if (attempt < 3) setTimeout(() => ensureProfile(user, attempt + 1), 1500 * attempt);
+        else setSyncStatus("profile");
+    }
 }
 
 // ---------- Session ----------
@@ -1840,8 +1867,14 @@ async function logout() {
 
 function onAuthChanged(user) {
     $("auth-checking").classList.add("hidden");
-    if (user) startSession(user);
-    else endSession();
+    try {
+        if (user) startSession(user);
+        else endSession();
+    } catch (error) {
+        console.error(error);
+        showAuthForm();
+        showAuthError(`Something went wrong while opening the account (${error.message}). Please reload the page.`);
+    }
 }
 
 // ---------- Login screen ----------
@@ -1868,6 +1901,7 @@ function setAuthMode(mode) {
     $("tab-login").classList.toggle("active", !registering);
     $("tab-register").classList.toggle("active", registering);
     $("auth-confirm-field").classList.toggle("hidden", !registering);
+    $("auth-password-hint").classList.toggle("hidden", !registering);
     $("auth-submit").textContent = registering ? "Create account" : "Log in";
     $("auth-password").autocomplete = registering ? "new-password" : "current-password";
     hideAuthError();
@@ -1894,7 +1928,15 @@ function friendlyAuthError(error) {
         "auth/too-many-requests": "Too many attempts. Please wait a moment and try again.",
         "auth/network-request-failed": "Network error. Check your internet connection.",
         "auth/operation-not-allowed": "Email/password sign-in is not enabled in your Firebase project (Authentication > Sign-in method).",
-        "auth/invalid-api-key": "The Firebase API key is invalid. Check FIREBASE_CONFIG in script.js."
+        "auth/invalid-api-key": "The Firebase API key is invalid. Check FIREBASE_CONFIG in script.js.",
+        "auth/invalid-email": "This username can't be used. Please try another one.",
+        "auth/password-does-not-meet-requirements": "The password does not meet the requirements set in your Firebase project.",
+        "auth/quota-exceeded": "Firebase's limit for new accounts was reached. Please try again later.",
+        "auth/admin-restricted-operation": "Creating accounts is disabled in your Firebase project (Authentication > Settings > User actions).",
+        "auth/operation-not-supported-in-this-environment": "Firebase sign-in does not work when the page is opened as a file. Open it through a web server (for example http://localhost:8000).",
+        "auth/unauthorized-domain": "This website address is not authorized in Firebase (Authentication > Settings > Authorized domains).",
+        "auth/web-storage-unsupported": "Your browser blocks the storage needed to stay signed in. Allow cookies and site data for this page.",
+        "auth/internal-error": "Firebase reported an internal error. Please try again in a moment."
     };
     return messages[error.code] || `Something went wrong (${error.code || error.message}).`;
 }
@@ -1902,8 +1944,10 @@ function friendlyAuthError(error) {
 function setAuthBusy(busy) {
     const button = $("auth-submit");
     button.disabled = busy;
-    if (busy) button.textContent = "Please wait…";
-    else setAuthMode(authMode);
+    // Only the button changes here: an error message that was just shown must stay visible
+    button.textContent = busy
+        ? "Please wait…"
+        : (authMode === "register" ? "Create account" : "Log in");
 }
 
 $("tab-login").addEventListener("click", () => setAuthMode("login"));
@@ -1925,6 +1969,11 @@ $("auth-form").addEventListener("submit", async (event) => {
         showAuthError("Please enter your password.");
         return;
     }
+    if (authMode === "register" && password.length < 6) {
+        showAuthError("The password must have at least 6 characters.");
+        $("auth-password").focus();
+        return;
+    }
     if (authMode === "register" && password !== $("auth-confirm").value) {
         showAuthError("The two passwords are different.");
         return;
@@ -1937,7 +1986,10 @@ $("auth-form").addEventListener("submit", async (event) => {
         else await auth.signInWithEmailAndPassword(email, password);
         // onAuthStateChanged takes it from here
     } catch (error) {
+        console.error(error);
         showAuthError(friendlyAuthError(error));
+        $("auth-password").focus();
+        $("auth-password").select();
     } finally {
         setAuthBusy(false);
     }
